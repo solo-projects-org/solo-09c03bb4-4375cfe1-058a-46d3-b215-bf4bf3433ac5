@@ -7,7 +7,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 
 from .config import common_questions
-from .db import get_read_conn, init_db, write_tx
+from .db import get_read_conn, init_db, read_snapshot, write_tx
 from .models import RecordIn, TrialIn, group_key_to_scores
 from .repository import upsert_record
 from .scoring import MissingSampleError, equate
@@ -64,20 +64,21 @@ def trial(payload: TrialIn) -> JSONResponse:
     """试算：甲卷分数线 -> 乙卷对应最低整数分。
 
     参考人数大于零的组若在甲卷或乙卷缺样，返回 409 并列出卷型与公共题得分，
-    本次不出数。
+    本次不出数。缺样检查、版本核对与两卷曲线在同一只读快照事务内完成，
+    试算期间提交的录分/更正不会拆散本次结果。
     """
-    with get_read_conn() as conn:
-        try:
+    try:
+        with read_snapshot() as conn:
             result = equate(conn, payload.paper_a_cutoff, payload.reference_groups)
-        except MissingSampleError as exc:
-            return JSONResponse(
-                status_code=409,
-                content={
-                    "error": "missing_samples",
-                    "message": exc.args[0],
-                    "missing": exc.missing,
-                },
-            )
+    except MissingSampleError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": "missing_samples",
+                "message": exc.args[0],
+                "missing": exc.missing,
+            },
+        )
     return JSONResponse(result)
 
 

@@ -36,6 +36,34 @@ F_paper(x) = Σ_g (w_g / W) × (组 g 中总分 ≤ x 的人数 / 组 g 样本�
 - 换算走独立只读连接，只读取汇总表；WAL + 写锁保证更正期间读请求照常按
   已提交数据服务，不会读到半更新状态。
 
+### 试算缓存与同快照一致性（/trials/equate 优化）
+
+教研员会连续试算多条分数线、调整参考人数或更换参考组，因此试算对
+「同一卷 × 同一公共题组」的分布做进程内累计人数缓存（`app/cache.py`）：
+
+- 缓存单元是该组在总分 0～150 上的**累计人数数组** `cum[x]=Σ_{s≤x} headcount`
+  与一个版本号 `rev`。命中时直接用累计人数算加权 CDF，**跳过该组的
+  `score_summary` 汇总明细查询**；只改参考人数时权重变化、分布缓存照常复用。
+- `group_versions(paper, group_key, rev)` 表与汇总改动在**同一写事务**内
+  维护：每次录分/更正提交，受影响的 `(卷, 组)` 键 `rev + 1`。试算在同一只读
+  快照事务（`db.read_snapshot()`）内先一次性核对各所需组的 `rev`：
+  `rev` 与缓存标记一致才复用，否则在**同一快照**内重读该组明细并重建缓存。
+  - 同卷同组改分：该键版本更新；
+  - 跨组更正：移出的旧组键与移入的新组键都更新；
+  - 跨卷更正：旧卷键与新卷键都更新；
+  - 原组被移空但仍在参考人群中：明细读回空分布，组样本人数为 0，
+    照旧返回 `409 missing_samples`；
+  - 更正失败事务回滚，`rev` 与汇总一起复原，缓存继续沿用原分布。
+- 一次试算的版本核对、缺样检查、甲/乙两卷 0～150 曲线全部来自同一个
+  SQLite 读快照；试算期间录分与更正照常提交（WAL 读写不互斥），在途试算
+  仍返回它开快照时的已提交结果，新分布只影响随后发起的试算。
+- 缓存为进程内单例、线程安全；`init_db()` 建库时清空，测试重建库与
+  容器重启都不会携带旧版本标记。新增 `group_versions` 表为
+  `CREATE TABLE IF NOT EXISTS` 幂等迁移，沿用原 `score_data` 数据卷与
+  `/data/scores.db`，旧库数据不受影响。
+- API 字段、状态码、`Fraction` 精确比较与输出浮点口径均未改变；
+  已用基线 HEAD 与优化后服务对同一数据集做过 15 组请求的响应文本逐字节 A/B 对比。
+
 ## 启动（Docker Compose）
 
 ```bash
@@ -122,6 +150,22 @@ bash scripts/demo.sh
 
 因此甲卷 100 分对应乙卷最低整数分 **100**。
 
+缓存优化场景另有可试跑脚本（用独立 `CD*` 考生号，重复运行会重置该批样本；
+建议在全新数据卷上运行以对照文末手算值）：
+
+```bash
+bash scripts/demo_cache.sh
+# 覆盖：连续同请求响应逐字节一致、只调参考人数、换参考组只重读新组明细、
+# 跨组更正后移出/移入四键均刷新、移空组仍 409、80 次并发试算全部 200
+```
+
+不启动服务也可以跑带明细读取计数的实测脚本（TestClient + SQL 追踪，
+逐项打印读取次数并断言手算预期）：
+
+```bash
+PYTHONPATH=.pylibs:. python3 scripts/verify_cache.py
+```
+
 ## 本地开发（无 Docker 时）
 
 ```bash
@@ -131,16 +175,19 @@ PYTHONPATH=.pylibs:. \
   DATABASE_URL=./run-data/scores.db COMMON_QUESTIONS=q1 \
   python3 -m uvicorn app.main:app --port 8000
 
-# 测试（11 个用例：换算口径、更正、缺样、事务回滚、并发读写、多公共题）
+# 测试（19 个用例：换算口径、更正、缺样、事务回滚、并发读写、多公共题，
+# 以及缓存命中/换组读取/跨卷跨组失效/失败沿用/试算快照一致性）
 PYTHONPATH=.pylibs:. python3 -m pytest tests/
 ```
 
 ## 目录结构
 
 ```
-app/            FastAPI 应用（config/db/models/repository/scoring/main）
-tests/          pytest 端到端测试
-scripts/demo.sh 可试跑的 API 请求集合
+app/            FastAPI 应用（config/db/models/repository/scoring/cache/main）
+tests/          pytest 端到端测试（test_api / test_multi_question / test_cache_optimization）
+scripts/demo.sh       基础可试跑 API 请求（44 人样本 + 更正 + 缺样）
+scripts/demo_cache.sh 缓存/换组/跨组更正/并发试算的可试跑 API 请求
+scripts/verify_cache.py 带明细读取计数的缓存实测脚本（TestClient）
 examples/       请求体样例
 Dockerfile, docker-compose.yml, requirements.txt
 ```

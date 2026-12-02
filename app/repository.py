@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 
+from .db import bump_group_versions
 from .models import RecordIn, make_group_key
 
 
@@ -60,6 +61,15 @@ def upsert_record(conn: sqlite3.Connection, record: RecordIn) -> dict[str, objec
     ).fetchone()
     corrected = old is not None
 
+    # 本次写入会改变分布的全部 (卷型, 公共题组) 键：
+    # 更正时旧位置（移出）与新位置（移入）都要标记版本变化，
+    # 覆盖同组改分、跨卷、跨组三种情形；同键只计一次。
+    affected_keys: list[tuple[str, str]] = [(record.paper, group_key)]
+    if corrected:
+        old_key = (old["paper"], old["group_key"])
+        if old_key != affected_keys[0]:
+            affected_keys.append(old_key)
+
     if corrected:
         _decrement_bucket(
             conn, old["paper"], old["group_key"], int(old["total_score"])
@@ -85,6 +95,10 @@ def upsert_record(conn: sqlite3.Connection, record: RecordIn) -> dict[str, objec
         ),
     )
     _increment_bucket(conn, record.paper, group_key, record.total_score)
+
+    # 与汇总改动同一事务提交版本递增；此前任何一步抛错都会整体回滚，
+    # 版本号与汇总保持原状态，试算缓存继续命中原分布。
+    bump_group_versions(conn, affected_keys)
 
     return {
         "exam_id": record.exam_id,

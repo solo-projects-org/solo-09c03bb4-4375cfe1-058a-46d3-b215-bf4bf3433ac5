@@ -11,6 +11,7 @@ import threading
 from contextlib import contextmanager
 from collections.abc import Iterator
 
+from .cache import group_cache
 from .config import database_url
 
 _write_lock = threading.Lock()
@@ -63,13 +64,69 @@ def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_summary_paper_group "
             "ON score_summary(paper, group_key)"
         )
+        # 组分布版本：每个 (卷型, 公共题组) 一行，写事务内随汇总变动一并 +1。
+        # 试算在同一只读快照内核对 rev，决定缓存累计人数能否复用。
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS group_versions (
+                paper     TEXT NOT NULL CHECK (paper IN ('A', 'B')),
+                group_key TEXT NOT NULL,
+                rev       INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (paper, group_key)
+            )
+            """
+        )
     finally:
         conn.close()
+    # 新库（或测试重建库）后进程内缓存不得携带旧库的版本标记。
+    group_cache.clear()
+
+
+def bump_group_versions(
+    conn: sqlite3.Connection, keys: list[tuple[str, str]]
+) -> None:
+    """在当前写事务内为受影响的 (paper, group_key) 各递增一次 rev。
+
+    同一事务内调用：若后续步骤失败，事务整体回滚，版本号也回到原状。
+    """
+    seen: set[tuple[str, str]] = set()
+    for key in keys:
+        if key in seen:
+            continue
+        seen.add(key)
+        conn.execute(
+            """
+            INSERT INTO group_versions (paper, group_key, rev)
+            VALUES (?, ?, 1)
+            ON CONFLICT(paper, group_key)
+            DO UPDATE SET rev = group_versions.rev + 1
+            """,
+            key,
+        )
 
 
 def get_read_conn() -> sqlite3.Connection:
     """只读连接：每次请求独立连接，只看到已提交的数据。"""
     return _connect()
+
+
+@contextmanager
+def read_snapshot() -> Iterator[sqlite3.Connection]:
+    """开启一个只读快照事务。
+
+    WAL 下事务内的所有 SELECT 共享同一已提交快照：一次试算的缺样检查、
+    版本核对与两卷曲线读取不会被试算期间提交的录分/更正拆散。
+    """
+    conn = _connect()
+    try:
+        conn.execute("BEGIN")
+        yield conn
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
 
 
 @contextmanager
